@@ -1,9 +1,20 @@
-#include <M5Unified.h>
+#include "M5Unified.h"
 #include "esp_log.h"
 
 extern "C" {
 #include "mrubyc.h"
+
+void mrbc_esp32_i2c_set_m5_internal_bus(
+    int port,
+    int sda_pin,
+    int scl_pin
+);
+
+void mrbc_esp32_i2c_clear_m5_internal_bus(void);
 }
+
+
+static const char* TAG = "M5unified";
 
 /*
  * Rubyの [R, G, B] をM5GFX用RGB565へ変換する。
@@ -98,6 +109,7 @@ mrbc_m5unified_get_pair(const mrbc_value *value, int *value1, int *value2, const
   return true;
 }
 
+
 //--------------------------------------------------
 
 static void mrbc_esp32_m5unified_new(struct VM *vm, mrbc_value v[], int argc)
@@ -125,7 +137,24 @@ static void mrbc_esp32_m5unified_initialize(struct VM *vm, mrbc_value v[], int a
     cfg.internal_mic = microphone.tt == MRBC_TT_TRUE;
     cfg.output_power = output_power.tt != MRBC_TT_FALSE;
     cfg.clear_display = clear_display.tt != MRBC_TT_FALSE;
+
     M5.begin(cfg);
+
+    const int in_enabled = M5.In_I2C.isEnabled() ? 1 : 0;
+    const int in_port = static_cast<int>(M5.In_I2C.getPort());
+    const int in_sda =  static_cast<int>(M5.In_I2C.getSDA());
+    const int in_scl =  static_cast<int>(M5.In_I2C.getSCL());
+
+    ESP_LOGI(TAG, "In_I2C enabled=%d", in_enabled);
+    ESP_LOGI(TAG, "In_I2C port=%d", in_port);
+    ESP_LOGI(TAG, "In_I2C SDA=%d", in_sda);
+    ESP_LOGI(TAG, "In_I2C SCL=%d", in_scl);
+    
+    // I2C バスの情報を I2C クラスに教える
+    if (in_enabled && in_port >= 0 && in_sda >= 0 && in_scl >= 0) {
+      mrbc_esp32_i2c_set_m5_internal_bus(in_port, in_sda, in_scl);
+    }
+    
     if (M5.Display.width() <= 0 || M5.Display.height() <= 0) {
       ESP_LOGE("M5Unified", "display initialization failed: %dx%d",
                M5.Display.width(), M5.Display.height());

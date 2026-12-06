@@ -2,13 +2,15 @@
   @brief
   mruby/c I2C class for ESP32
   initialize メソッドは Ruby コード側で定義する
+
+  M5unified との共存のために，M5unified の設定を保管しておくための変数を用意している
 */
 
 #include "mrbc_esp32_i2c.h"
 #include "driver/i2c_master.h"
 #include "esp_err.h"
 #include "esp_log.h"
-//#include "driver/gpio.h"
+#include "stdbool.h"
 
 // I2Cデバイスを最大8つまでサポート（必要に応じて数を変更）
 #define MAX_I2C_DEVICES 8 
@@ -62,22 +64,36 @@ typedef struct {
   int device_count;
 } i2c_handles_t;
 
-
-/*! @def
-  I2C Read 操作で用意されるバッファの長さ。
-*/
-
-//デフォルト値の設定
-
-
 //プロトタイプ宣言
 uint8_t * make_output_buffer(mrb_vm *vm, mrb_value v[], int argc,
                              int start_idx, int *ret_bufsiz);
 
-/*! constructor
-  ESP32 は I2C の物理ユニットが 1 つしかないので ID は無視する (scl = 22, sda = 21)
+// M5Unifiedが初期化した内部I2Cバスの情報。
+static bool m5_internal_i2c_valid = false;
+static int m5_internal_i2c_port = -1;
+static int m5_internal_i2c_sda = -1;
+static int m5_internal_i2c_scl = -1;
 
-  i2c = I2C.new( )		
+// M5Unified側から呼ぶ登録関数
+void mrbc_esp32_i2c_set_m5_internal_bus(int port, int sda_pin, int scl_pin)
+{
+    m5_internal_i2c_port = port;
+    m5_internal_i2c_sda = sda_pin;
+    m5_internal_i2c_scl = scl_pin;
+
+    // すべての値を設定してから有効にする
+    m5_internal_i2c_valid = true;
+    ESP_LOGI(
+        TAG, "M5Unified internal I2C registered: port=%d SDA=%d SCL=%d",
+        port, sda_pin, scl_pin);
+}
+
+
+/*! constructor
+  ID を省略すると，ID = 0 となる．ID = 0 or 1 とする
+  
+  i2c = I2C.new()
+  i2c = I2C.new( 0 )
   i2c = I2C.new( scl_pin:22, sda_pin:21, frequency:100000 )
 */
 static void mrbc_esp32_i2c_new(mrbc_vm *vm, mrbc_value v[], int argc)
@@ -96,13 +112,23 @@ static void mrbc_esp32_i2c_new(mrbc_vm *vm, mrbc_value v[], int argc)
  */
 static void mrbc_esp32_i2c_initialize(mrbc_vm *vm, mrbc_value v[], int argc)
 {
-  //構造体の定義
+  i2c_port_num_t i2c_bus_port ;
+  int i2c_scl_pin = SCLPIN;
+  int i2c_sda_pin = SDAPIN;  
   i2c_handles_t handles = {0}; // 構造体全体をゼロクリア
   handles.i2c_freq = 100000;   // 100 kHz
   handles.device_count = 0;
-  int i2c_scl_pin = SCLPIN;
-  int i2c_sda_pin = SDAPIN;  
-
+  handles.bus_handle = NULL;
+  
+  // I2C バスの ID
+  if ( GET_INT_ARG(1) == 0 ){
+    i2c_bus_port = I2C_NUM_0;
+  }else if ( GET_INT_ARG(1) == 1 ){
+    i2c_bus_port = I2C_NUM_1;
+  }else{
+    i2c_bus_port = I2C_NUM_0;
+  }
+  
   //オプション解析. unit は使わない．
   MRBC_KW_ARG(frequency, freq, scl_pin, sda_pin, unit);
   if( MRBC_ISNUMERIC(frequency) ) {
@@ -126,27 +152,66 @@ static void mrbc_esp32_i2c_initialize(mrbc_vm *vm, mrbc_value v[], int argc)
   //バスの設定
   i2c_master_bus_config_t bus_config = {
     .clk_source = I2C_CLK_SRC_DEFAULT,
-    .i2c_port   = I2C_NUM_0,
+    .i2c_port   = i2c_bus_port,
     .scl_io_num = i2c_scl_pin,
     .sda_io_num = i2c_sda_pin,
     .glitch_ignore_cnt = 7,
     .flags.enable_internal_pullup = true,
   };
 
-  //  i2c_master_bus_handle_t bus_handle;
-  ESP_ERROR_CHECK(i2c_new_master_bus(&bus_config, &handles.bus_handle));
-  if (handles.bus_handle != NULL) {
-    ESP_LOGI(TAG, "I2C bus initialized.");
-  } else {
-    ESP_LOGE(TAG, "I2C bus not initialized.");
-    return;
-  }
+  /*
+   * ユーザー指定がM5Unifiedの内部I2Cと同じか確認する
+   */
+  const bool same_as_m5_internal =
+    m5_internal_i2c_valid 
+    && m5_internal_i2c_sda  == i2c_sda_pin
+    && m5_internal_i2c_scl  == i2c_scl_pin;  
 
+  // ピンが異なるが，ポート番号が重複する場合は，内部的に変更
+  if (!same_as_m5_internal){
+    if (m5_internal_i2c_port == i2c_bus_port) {
+      i2c_bus_port = (i2c_bus_port + 1) % 2;
+      bus_config.i2c_port = i2c_bus_port;
+      ESP_LOGI(TAG, "Change I2C bus: port=%d", i2c_bus_port);
+    }
+  }
+  
+  if (same_as_m5_internal) {
+    /*
+     * M5Unifiedが初期化した内部I2Cと同じ物理バス。
+     * i2c_new_master_bus()は呼ばず、既存ハンドルを取得する。
+     * 但し，port 番号は M5unified に合わせる．
+     */
+    esp_err_t err =
+      i2c_master_get_bus_handle((i2c_port_num_t)m5_internal_i2c_port, &handles.bus_handle);
+    
+    if (err != ESP_OK || handles.bus_handle == NULL) {
+      ESP_LOGE(TAG, "Failed to get M5Unified internal I2C bus: %s", esp_err_to_name(err));
+      return;
+    }
+    
+    ESP_LOGI(TAG, "Using M5Unified internal I2C bus: port=%d SDA=%d SCL=%d",
+	     m5_internal_i2c_port, i2c_sda_pin, i2c_scl_pin);
+  } else {
+
+    esp_err_t err =
+      i2c_new_master_bus(&bus_config, &handles.bus_handle);
+    
+    if (err != ESP_OK || handles.bus_handle == NULL) {
+      ESP_LOGE(TAG, "I2C bus initialization failed: %s", esp_err_to_name(err));
+      return;
+    }
+    
+    ESP_LOGI(TAG, "New I2C bus initialized: port=%d, SDA=%d, SCL=%d",
+	     (int)i2c_bus_port, i2c_sda_pin, i2c_scl_pin);
+  }
+  ESP_LOGI(TAG, "I2C bus is ready.");
+  
   // instance->data を構造体へのポインタとみなして、値を代入する。
   *((i2c_handles_t *)(v[0].instance->data)) = handles;
-
+  
   ESP_LOGI(TAG, "I2C initial");
-  ESP_LOGI(TAG, "unit:    %i", I2C_NUM_0);
+  ESP_LOGI(TAG, "unit:    %i", i2c_bus_port);
   ESP_LOGI(TAG, "scl_pin: %i", i2c_scl_pin);
   ESP_LOGI(TAG, "sda_pin: %i", i2c_sda_pin);
 }
@@ -154,7 +219,7 @@ static void mrbc_esp32_i2c_initialize(mrbc_vm *vm, mrbc_value v[], int argc)
 
 // I2Cデバイスハンドルを検索または作成するヘルパー関数
 // 成功した場合はハンドルを返し、失敗した場合は NULL を返す。
-static i2c_master_dev_handle_t get_or_create_dev_handle(i2c_handles_t *handles, int i2c_addr_7)
+  static i2c_master_dev_handle_t get_or_create_dev_handle(i2c_handles_t *handles, int i2c_addr_7)
 {
   // 既存のデバイスハンドルを検索
   for (int i = 0; i < handles->device_count; i++) {
@@ -429,6 +494,41 @@ static void mrbc_esp32_i2c_scan(
 }
 
 
+static void mrbc_esp32_i2c_reset(
+    mrb_vm *vm,
+    mrbc_value v[],
+    int argc)
+{
+  i2c_handles_t *handles =
+      (i2c_handles_t *)v[0].instance->data;
+
+  if (handles == NULL ||
+      handles->bus_handle == NULL) {
+    ESP_LOGE(TAG, "I2C bus is not initialized");
+    SET_FALSE_RETURN();
+    return;
+  }
+
+  esp_err_t err =
+      i2c_master_bus_reset(handles->bus_handle);
+
+  if (err != ESP_OK) {
+    ESP_LOGE(
+      TAG,
+      "I2C bus reset failed: %s",
+      esp_err_to_name(err)
+    );
+    SET_FALSE_RETURN();
+    return;
+  }
+
+  vTaskDelay(pdMS_TO_TICKS(10));
+
+  ESP_LOGI(TAG, "I2C bus reset completed");
+  SET_TRUE_RETURN();
+}
+
+
 /*! クラス定義処理を記述した関数
   この関数を呼ぶことでクラス I2C が定義される
 
@@ -447,4 +547,5 @@ mrbc_esp32_i2c_gem_init(struct VM* vm)
   mrbc_define_method(vm, i2c, "read",       mrbc_esp32_i2c_read);
   mrbc_define_method(vm, i2c, "readfrom",   mrbc_esp32_i2c_readfrom);
   mrbc_define_method(vm, i2c, "scan",       mrbc_esp32_i2c_scan);
+  mrbc_define_method(vm, i2c, "reset",      mrbc_esp32_i2c_reset);
 }
