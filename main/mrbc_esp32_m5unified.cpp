@@ -1,5 +1,7 @@
 #include "M5Unified.h"
 #include "esp_log.h"
+#include <string.h>
+#include <stdint.h>
 
 extern "C" {
 #include "mrubyc.h"
@@ -10,11 +12,24 @@ void mrbc_esp32_i2c_set_m5_internal_bus(
     int scl_pin
 );
 
-void mrbc_esp32_i2c_clear_m5_internal_bus(void);
+void mrbc_esp32_spi_set_m5_internal_bus(
+    int mosi_pin,
+    int miso_pin,
+    int sclk_pin
+);
 }
 
+#define M5U_SET_BOOL_RETURN(value) \
+  do {                             \
+    if (value) {                   \
+      SET_TRUE_RETURN();           \
+    } else {                       \
+      SET_FALSE_RETURN();          \
+    }                              \
+  } while (0)
 
 static const char* TAG = "M5unified";
+
 
 /*
  * Rubyの [R, G, B] をM5GFX用RGB565へ変換する。
@@ -123,9 +138,7 @@ static bool m5u_initialized = false;
 
 static void mrbc_esp32_m5unified_initialize(struct VM *vm, mrbc_value v[], int argc)
 {
-  MRBC_KW_ARG(rotation, imu, rtc, speaker, microphone, output_power, clear_display);
-  int rotation_value = MRBC_ISNUMERIC(rotation) ? MRBC_TO_INT(rotation) : 1;
-  if (rotation_value < 0 || rotation_value > 3) { SET_FALSE_RETURN(); return; }
+  MRBC_KW_ARG(imu, rtc, speaker, microphone, output_power, clear_display);
 
   if (!m5u_initialized) {
     auto cfg = M5.config();
@@ -140,6 +153,7 @@ static void mrbc_esp32_m5unified_initialize(struct VM *vm, mrbc_value v[], int a
 
     M5.begin(cfg);
 
+    // I2C バスの情報を I2C クラスに教える    
     const int in_enabled = M5.In_I2C.isEnabled() ? 1 : 0;
     const int in_port = static_cast<int>(M5.In_I2C.getPort());
     const int in_sda =  static_cast<int>(M5.In_I2C.getSDA());
@@ -150,9 +164,21 @@ static void mrbc_esp32_m5unified_initialize(struct VM *vm, mrbc_value v[], int a
     ESP_LOGI(TAG, "In_I2C SDA=%d", in_sda);
     ESP_LOGI(TAG, "In_I2C SCL=%d", in_scl);
     
-    // I2C バスの情報を I2C クラスに教える
     if (in_enabled && in_port >= 0 && in_sda >= 0 && in_scl >= 0) {
       mrbc_esp32_i2c_set_m5_internal_bus(in_port, in_sda, in_scl);
+    }
+
+    // SPI バスの情報を SPI クラスに教える
+    const int spi_mosi = M5.getPin(m5::sd_spi_mosi);
+    const int spi_miso = M5.getPin(m5::sd_spi_miso);
+    const int spi_sclk = M5.getPin(m5::sd_spi_sclk);
+
+    ESP_LOGI(TAG, "SPI MOSI=%d", spi_mosi);
+    ESP_LOGI(TAG, "SPI MISO=%d", spi_miso);
+    ESP_LOGI(TAG, "SPI SCLK=%d", spi_sclk);
+
+    if (spi_mosi >= 0 && spi_miso >= 0 && spi_sclk >= 0) {
+      mrbc_esp32_spi_set_m5_internal_bus(spi_mosi, spi_miso, spi_sclk);
     }
     
     if (M5.Display.width() <= 0 || M5.Display.height() <= 0) {
@@ -161,24 +187,36 @@ static void mrbc_esp32_m5unified_initialize(struct VM *vm, mrbc_value v[], int a
       SET_FALSE_RETURN();
       return;
     }
+
     m5u_initialized = true;
   }
-  M5.Display.setRotation(rotation_value);
+
   *((bool *)(v[0].instance->data)) = true;
 }
 
-static void mrbc_esp32_m5unified_width(struct VM *vm, mrbc_value v[], int argc)
+
+static void mrbc_esp32_m5unified_lcd_rotation(struct VM *vm, mrbc_value v[], int argc)
+{
+  MRBC_KW_ARG(rotation);
+  int rotation_value = MRBC_ISNUMERIC(rotation) ? MRBC_TO_INT(rotation) : 0;
+  if (rotation_value < 0 || rotation_value > 3) { SET_FALSE_RETURN(); return; }
+  
+  M5.Display.setRotation(rotation_value);
+  SET_TRUE_RETURN();
+}
+
+static void mrbc_esp32_m5unified_lcd_width(struct VM *vm, mrbc_value v[], int argc)
 {
   SET_INT_RETURN(M5.Display.width());
 }
 
-static void mrbc_esp32_m5unified_height(struct VM *vm, mrbc_value v[], int argc)
+  static void mrbc_esp32_m5unified_lcd_height(struct VM *vm, mrbc_value v[], int argc)
 {
   SET_INT_RETURN(M5.Display.height());
 }
 
 static void
-mrbc_esp32_m5unified_clear(mrbc_vm *vm, mrbc_value v[], int argc)
+mrbc_esp32_m5unified_lcd_clear(mrbc_vm *vm, mrbc_value v[], int argc)
 {
   /*
    * Ruby側:
@@ -199,12 +237,11 @@ mrbc_esp32_m5unified_clear(mrbc_vm *vm, mrbc_value v[], int argc)
     );
 
   M5.Display.fillScreen(lcd_color);
-
-  SET_NIL_RETURN();
+  SET_TRUE_RETURN();
 }
 
 static void
-mrbc_esp32_m5unified_rect(mrbc_vm *vm, mrbc_value v[], int argc)
+mrbc_esp32_m5unified_lcd_rect(mrbc_vm *vm, mrbc_value v[], int argc)
 {
   /*
    * Ruby側:
@@ -290,7 +327,7 @@ mrbc_esp32_m5unified_rect(mrbc_vm *vm, mrbc_value v[], int argc)
 
 
 static void
-mrbc_esp32_m5unified_circle(mrbc_vm *vm, mrbc_value v[], int argc)
+mrbc_esp32_m5unified_lcd_circle(mrbc_vm *vm, mrbc_value v[], int argc)
 {
   /*
    * Ruby側:
@@ -386,7 +423,7 @@ mrbc_esp32_m5unified_circle(mrbc_vm *vm, mrbc_value v[], int argc)
 
 
 static void
-mrbc_esp32_m5unified_line(mrbc_vm *vm, mrbc_value v[], int argc)
+mrbc_esp32_m5unified_lcd_line(mrbc_vm *vm, mrbc_value v[], int argc)
 {
   /*
    * Ruby側:
@@ -508,7 +545,7 @@ mrbc_esp32_m5unified_line(mrbc_vm *vm, mrbc_value v[], int argc)
 
 
 static void
-mrbc_esp32_m5unified_text(mrbc_vm *vm, mrbc_value v[], int argc)
+mrbc_esp32_m5unified_lcd_text(mrbc_vm *vm, mrbc_value v[], int argc)
 {
   /*
    * Ruby側:
@@ -667,7 +704,7 @@ mrbc_esp32_m5unified_text(mrbc_vm *vm, mrbc_value v[], int argc)
 }
 
 static void
-mrbc_esp32_m5unified_pixel(mrbc_vm *vm, mrbc_value v[], int argc)
+mrbc_esp32_m5unified_lcd_pixel(mrbc_vm *vm, mrbc_value v[], int argc)
 {
   /*
    * Ruby側:
@@ -748,18 +785,143 @@ mrbc_esp32_m5unified_pixel(mrbc_vm *vm, mrbc_value v[], int argc)
   SET_TRUE_RETURN();
 }
 
+/*
+ * M5Unified subsystems: touch, IMU, buttons, speaker, power and RTC.
+ */
+typedef struct {
+  bool pressed;
+  bool was_pressed;
+  bool was_released;
+  bool clicked;
+  bool holding;
+} m5u_button_cache_t;
 
-/* M5Unified subsystems: touch, IMU, buttons, speaker, power and RTC. */
 typedef struct {
   float ax, ay, az, gx, gy, gz, mx, my, mz, temperature;
   bool accel_ok, gyro_ok, mag_ok, temp_ok;
   int16_t touch_x, touch_y;
   uint8_t touch_count;
   bool touch_pressed, touch_released, touch_clicked, touching, touch_holding;
+  m5u_button_cache_t button_a, button_b, button_c, button_power;
 } m5u_cache_t;
-static m5u_cache_t m5u_cache;
 
-static void m5u_update(mrbc_vm *vm, mrbc_value v[], int argc) { M5.update(); SET_NIL_RETURN(); }
+static m5u_cache_t m5u_cache = {};
+
+/*
+ * キャッシュ状態の保存
+ */
+static void m5u_cache_button(
+  m5::Button_Class &button,
+  m5u_button_cache_t &cache
+) {
+  cache.pressed = button.isPressed();
+  cache.was_pressed = button.wasPressed();
+  cache.was_released = button.wasReleased();
+  cache.clicked = button.wasClicked();
+  cache.holding = button.isHolding();
+}
+
+static void m5u_cache_buttons()
+{
+  m5u_cache_button(M5.BtnA, m5u_cache.button_a);
+  m5u_cache_button(M5.BtnB, m5u_cache.button_b);
+  m5u_cache_button(M5.BtnC, m5u_cache.button_c);
+  m5u_cache_button(M5.BtnPWR, m5u_cache.button_power);
+}
+
+static bool m5u_cache_touch()
+{
+  if (!M5.Touch.isEnabled()) {
+    m5u_cache.touch_count = 0;
+    m5u_cache.touch_pressed = false;
+    m5u_cache.touch_released = false;
+    m5u_cache.touch_clicked = false;
+    m5u_cache.touching = false;
+    m5u_cache.touch_holding = false;
+
+    return false;
+  }
+
+  m5u_cache.touch_count = M5.Touch.getCount();
+
+  const auto &detail = M5.Touch.getDetail(0);
+
+  m5u_cache.touching = detail.isPressed();
+  m5u_cache.touch_pressed = detail.wasPressed();
+  m5u_cache.touch_released = detail.wasReleased();
+  m5u_cache.touch_clicked = detail.wasClicked();
+  m5u_cache.touch_holding = detail.isHolding();
+
+  if (
+    m5u_cache.touching ||
+    m5u_cache.touch_pressed ||
+    m5u_cache.touch_released ||
+    m5u_cache.touch_clicked
+  ) {
+    m5u_cache.touch_x = detail.x;
+    m5u_cache.touch_y = detail.y;
+  }
+
+  return true;
+}
+
+static bool m5u_cache_imu()
+{
+  if (!M5.Imu.isEnabled()) {
+    m5u_cache.accel_ok = false;
+    m5u_cache.gyro_ok = false;
+    m5u_cache.mag_ok = false;
+    m5u_cache.temp_ok = false;
+
+    return false;
+  }
+
+  m5u_cache.accel_ok = M5.Imu.getAccel(
+    &m5u_cache.ax, &m5u_cache.ay, &m5u_cache.az
+  );
+
+  m5u_cache.gyro_ok = M5.Imu.getGyro(
+    &m5u_cache.gx, &m5u_cache.gy, &m5u_cache.gz
+  );
+
+  m5u_cache.mag_ok = M5.Imu.getMag(
+    &m5u_cache.mx, &m5u_cache.my, &m5u_cache.mz
+  );
+  
+  m5u_cache.temp_ok = M5.Imu.getTemp(
+    &m5u_cache.temperature
+  );
+
+  return (
+    m5u_cache.accel_ok ||
+    m5u_cache.gyro_ok ||
+    m5u_cache.mag_ok ||
+    m5u_cache.temp_ok
+  );
+}
+
+/*
+ * 状態の取得．IMU, Button, Touch の状態をまとめて取得
+ */
+
+static void
+m5u_read(mrbc_vm *vm, mrbc_value v[], int argc) {
+  /*
+   * Update button and touch state once.
+   * Do not call M5.update() from individual getter methods.
+   */
+  M5.update();
+
+  m5u_cache_buttons();
+  m5u_cache_touch();
+  m5u_cache_imu();
+
+  SET_TRUE_RETURN();
+}
+
+
+//------------------------------------------------------------------
+//static void m5u_update(mrbc_vm *vm, mrbc_value v[], int argc) { M5.update(); SET_NIL_RETURN(); }
 
 static void m5u_board(mrbc_vm *vm, mrbc_value v[], int argc) { SET_INT_RETURN((int)M5.getBoard()); }
 
@@ -907,29 +1069,707 @@ FLOAT_METHOD(m5u_mx,m5u_cache.mx) FLOAT_METHOD(m5u_my,m5u_cache.my) FLOAT_METHOD
 
 FLOAT_METHOD(m5u_temperature,m5u_cache.temperature)
 
+// ----------------------------------------------
 static m5::Button_Class *m5u_button(int id){switch(id){case 0:return &M5.BtnA;case 1:return &M5.BtnB;case 2:return &M5.BtnC;case 3:return &M5.BtnPWR;default:return nullptr;}}
 
-static void m5u_button_pressed(mrbc_vm *vm,mrbc_value v[],int argc){auto b=(argc>0&&MRBC_ISNUMERIC(v[1]))?m5u_button(MRBC_TO_INT(v[1])):nullptr;if(b&&b->isPressed())SET_TRUE_RETURN();else SET_FALSE_RETURN();}
+static void m5u_button_read(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  /*
+   * Update M5Unified button states once, then copy them
+   * to the mruby/c-side cache.
+   */
+  M5.update();
+  m5u_cache_buttons();
 
-static void m5u_button_was_pressed(mrbc_vm *vm,mrbc_value v[],int argc){auto b=(argc>0&&MRBC_ISNUMERIC(v[1]))?m5u_button(MRBC_TO_INT(v[1])):nullptr;if(b&&b->wasPressed())SET_TRUE_RETURN();else SET_FALSE_RETURN();}
+  SET_TRUE_RETURN();
+}
 
-static void m5u_button_was_released(mrbc_vm *vm,mrbc_value v[],int argc){auto b=(argc>0&&MRBC_ISNUMERIC(v[1]))?m5u_button(MRBC_TO_INT(v[1])):nullptr;if(b&&b->wasReleased())SET_TRUE_RETURN();else SET_FALSE_RETURN();}
+static void m5u_button_a_pressed(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_a.pressed);
+}
 
-static void m5u_button_clicked(mrbc_vm *vm,mrbc_value v[],int argc){auto b=(argc>0&&MRBC_ISNUMERIC(v[1]))?m5u_button(MRBC_TO_INT(v[1])):nullptr;if(b&&b->wasClicked())SET_TRUE_RETURN();else SET_FALSE_RETURN();}
+static void m5u_button_a_was_pressed(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_a.was_pressed);
+}
 
-static void m5u_button_pressed_for(mrbc_vm *vm,mrbc_value v[],int argc){if(argc<2||!MRBC_ISNUMERIC(v[1])||!MRBC_ISNUMERIC(v[2])){SET_FALSE_RETURN();return;}auto b=m5u_button(MRBC_TO_INT(v[1]));if(b&&b->pressedFor(MRBC_TO_INT(v[2])))SET_TRUE_RETURN();else SET_FALSE_RETURN();}
+static void m5u_button_a_was_released(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_a.was_released);
+}
 
+static void m5u_button_a_clicked(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_a.clicked);
+}
+
+static void m5u_button_a_holding(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_a.holding);
+}
+
+static void m5u_button_b_pressed(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_b.pressed);
+}
+
+static void m5u_button_b_was_pressed(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_b.was_pressed);
+}
+
+static void m5u_button_b_was_released(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_b.was_released);
+}
+
+static void m5u_button_b_clicked(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_b.clicked);
+}
+
+static void m5u_button_b_holding(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_b.holding);
+}
+
+static void m5u_button_c_pressed(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_c.pressed);
+}
+
+static void m5u_button_c_was_pressed(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_c.was_pressed);
+}
+
+static void m5u_button_c_was_released(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_c.was_released);
+}
+
+static void m5u_button_c_clicked(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_c.clicked);
+}
+
+static void m5u_button_c_holding(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_c.holding);
+}
+
+static void m5u_button_power_pressed(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_power.pressed);
+}
+
+static void m5u_button_power_was_pressed(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_power.was_pressed);
+}
+
+static void m5u_button_power_was_released(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_power.was_released);
+}
+
+static void m5u_button_power_clicked(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_power.clicked);
+}
+
+static void m5u_button_power_holding(
+  mrbc_vm *vm,
+  mrbc_value v[],
+  int argc
+) {
+  M5U_SET_BOOL_RETURN(m5u_cache.button_power.holding);
+}
+
+
+
+
+//------------------------------------------------------------------
 static void m5u_speaker_available(mrbc_vm *vm,mrbc_value v[],int argc){if(M5.Speaker.isEnabled())SET_TRUE_RETURN();else SET_FALSE_RETURN();}
 
-static void m5u_tone(mrbc_vm *vm,mrbc_value v[],int argc){if(argc<1||!MRBC_ISNUMERIC(v[1])){SET_FALSE_RETURN();return;}uint32_t d=(argc>1&&MRBC_ISNUMERIC(v[2]))?MRBC_TO_INT(v[2]):0;if(M5.Speaker.tone(MRBC_TO_INT(v[1]),d))SET_TRUE_RETURN();else SET_FALSE_RETURN();}
+static void
+m5u_speaker_tone(mrbc_vm *vm, mrbc_value v[], int argc) 
+{
+    /*
+     * Ruby:
+     *
+     * m5.speaker_tone(
+     *   frequency: 440,
+     *   duration: 500,
+     *   async: false
+     * )
+     */
+    MRBC_KW_ARG(frequency, duration, async);
+
+    bool result = false;
+    bool arguments_valid = true;
+
+    /*
+     * 必須キーワード引数を確認する。
+     *
+     * MRBC_KW_MANDATORY()がfalseの場合は、mruby/c側で
+     * ArgumentErrorが設定される。
+     */
+    if (!MRBC_KW_MANDATORY(frequency)) {
+        arguments_valid = false;
+    }
+
+    /*
+     * frequency、duration、async以外の
+     * キーワード引数がないことを確認する。
+     */
+    if (arguments_valid && !MRBC_KW_END()) {
+        arguments_valid = false;
+    }
+
+    /*
+     * 省略可能な引数の既定値を設定する。
+     */
+    if (arguments_valid) {
+        if (!MRBC_KW_ISVALID(duration)) {
+            duration = mrbc_integer_value(500);
+        }
+
+        if (!MRBC_KW_ISVALID(async)) {
+            async = mrbc_false_value();
+        }
+    }
+
+    /*
+     * 引数の型を確認する。
+     */
+    if (arguments_valid
+        && (!MRBC_ISNUMERIC(frequency)
+            || !MRBC_ISNUMERIC(duration))) {
+
+        ESP_LOGE(
+            TAG,
+            "frequency and duration must be numeric."
+        );
+
+        arguments_valid = false;
+    }
+
+    if (arguments_valid
+        && async.tt != MRBC_TT_TRUE
+        && async.tt != MRBC_TT_FALSE) {
+
+        ESP_LOGE(
+            TAG,
+            "async must be true or false."
+        );
+
+        arguments_valid = false;
+    }
+
+    if (arguments_valid) {
+        const int frequency_hz =
+            MRBC_TO_INT(frequency);
+
+        const int duration_ms =
+            MRBC_TO_INT(duration);
+
+        const bool async_mode =
+            async.tt == MRBC_TT_TRUE;
+
+        if (frequency_hz <= 0) {
+            ESP_LOGE(
+                TAG,
+                "frequency must be greater than zero: %d",
+                frequency_hz
+            );
+
+            arguments_valid = false;
+        }
+
+        if (duration_ms <= 0) {
+            ESP_LOGE(
+                TAG,
+                "duration must be greater than zero: %d",
+                duration_ms
+            );
+
+            arguments_valid = false;
+        }
+
+        if (arguments_valid) {
+            result = M5.Speaker.tone(
+                static_cast<uint32_t>(frequency_hz),
+                static_cast<uint32_t>(duration_ms),
+                0,
+                true
+            );
+
+            ESP_LOGI(
+                TAG,
+                "Playing tone: frequency=%d "
+                "duration=%d async=%d result=%d",
+                frequency_hz,
+                duration_ms,
+                async_mode ? 1 : 0,
+                result ? 1 : 0
+            );
+
+            /*
+             * 同期モードでは再生終了まで待つ。
+             *
+             * async:falseが既定値なので、通常はこちらになる。
+             */
+            if (result && !async_mode) {
+                while (M5.Speaker.isPlaying(0)) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                }
+            }
+        }
+    }
+
+    /*
+     * キーワード引数を必ず解放する。
+     */
+    MRBC_KW_DELETE(
+        frequency,
+        duration,
+        async
+    );
+
+    if (result) {
+        SET_TRUE_RETURN();
+    }
+    else {
+        SET_FALSE_RETURN();
+    }
+}
+
+static int32_t 
+m5u_note_frequency(const char *note, int octave)
+{
+    if (note == NULL) {
+        return -1;
+    }
+    
+    /*
+     * オクターブ4の周波数。
+     */
+    int32_t frequency = -1;
+
+    if (strcmp(note, "ド") == 0
+        || strcmp(note, "C") == 0
+        || strcmp(note, "c") == 0) {
+        frequency = 262;
+    }
+    else if (strcmp(note, "レ") == 0
+             || strcmp(note, "D") == 0
+             || strcmp(note, "d") == 0) {
+        frequency = 294;
+    }
+    else if (strcmp(note, "ミ") == 0
+             || strcmp(note, "E") == 0
+             || strcmp(note, "e") == 0) {
+        frequency = 330;
+    }
+    else if (strcmp(note, "ファ") == 0
+             || strcmp(note, "F") == 0
+             || strcmp(note, "f") == 0) {
+        frequency = 349;
+    }
+    else if (strcmp(note, "ソ") == 0
+             || strcmp(note, "G") == 0
+             || strcmp(note, "g") == 0) {
+        frequency = 392;
+    }
+    else if (strcmp(note, "ラ") == 0
+             || strcmp(note, "A") == 0
+             || strcmp(note, "a") == 0) {
+        frequency = 440;
+    }
+    else if (strcmp(note, "シ") == 0
+             || strcmp(note, "B") == 0
+             || strcmp(note, "b") == 0) {
+        frequency = 494;
+    }
+    else if (strcmp(note, "ド#") == 0
+	     || strcmp(note, "ド♯") == 0
+	     || strcmp(note, "C#") == 0
+	     || strcmp(note, "c#") == 0) {
+      frequency = 277;
+    }
+    else if (strcmp(note, "レ#") == 0
+	     || strcmp(note, "レ♯") == 0
+	     || strcmp(note, "D#") == 0
+	     || strcmp(note, "d#") == 0) {
+      frequency = 311;
+    }
+    else if (strcmp(note, "ファ#") == 0
+	     || strcmp(note, "ファ♯") == 0
+	     || strcmp(note, "F#") == 0
+	     || strcmp(note, "f#") == 0) {
+      frequency = 370;
+    }
+    else if (strcmp(note, "ソ#") == 0
+	     || strcmp(note, "ソ♯") == 0
+	     || strcmp(note, "G#") == 0
+	     || strcmp(note, "g#") == 0) {
+      frequency = 415;
+    }
+    else if (strcmp(note, "ラ#") == 0
+	     || strcmp(note, "ラ♯") == 0
+	     || strcmp(note, "A#") == 0
+	     || strcmp(note, "a#") == 0) {
+      frequency = 466;
+    }    
+    else {
+      return -1;
+    }
+
+    /*
+     * 対応範囲をオクターブ0～8とする。
+     */
+    if (octave < 0 || octave > 8) {
+        return -1;
+    }
+
+    /*
+     * オクターブ4を基準にする。
+     *
+     * 1オクターブ上がると周波数は2倍、
+     * 1オクターブ下がると半分になる。
+     */
+    if (octave > 4) {
+        frequency <<= (octave - 4);
+    }
+    else if (octave < 4) {
+        /*
+         * 丸め誤差を抑えるため、半分にする前に
+         * 端数相当を加える。
+         */
+        const int shift = 4 - octave;
+
+        frequency =
+            (frequency + (1 << (shift - 1)))
+            >> shift;
+    }
+
+    return frequency;
+}
+
+static void
+m5u_speaker_note(mrbc_vm *vm, mrbc_value v[], int argc)
+{
+    /*
+     * Ruby:
+     *
+     * m5.speaker_note(
+     *   note: "C",
+     *   octave: 4,
+     *   duration: 500,
+     *   async: false
+     * )
+     */
+    MRBC_KW_ARG(note, octave, duration, async);
+
+    bool result = false;
+    bool arguments_valid = true;
+
+    /*
+     * noteは必須。
+     */
+    if (!MRBC_KW_MANDATORY(note)) {
+        arguments_valid = false;
+    }
+
+    /*
+     * 未知のキーワード引数を禁止する。
+     */
+    if (arguments_valid && !MRBC_KW_END()) {
+        arguments_valid = false;
+    }
+
+    /*
+     * 省略可能な引数の既定値。
+     */
+    if (arguments_valid) {
+        if (!MRBC_KW_ISVALID(octave)) {
+            octave = mrbc_integer_value(4);
+        }
+
+        if (!MRBC_KW_ISVALID(duration)) {
+            duration = mrbc_integer_value(500);
+        }
+
+        if (!MRBC_KW_ISVALID(async)) {
+            async = mrbc_false_value();
+        }
+    }
+
+    /*
+     * 引数の型を確認する。
+     */
+    if (arguments_valid
+        && note.tt != MRBC_TT_STRING) {
+
+        ESP_LOGE(
+            TAG,
+            "note must be a String."
+        );
+
+        arguments_valid = false;
+    }
+
+    if (arguments_valid
+        && !MRBC_ISNUMERIC(octave)) {
+
+        ESP_LOGE(
+            TAG,
+            "octave must be numeric."
+        );
+
+        arguments_valid = false;
+    }
+
+    if (arguments_valid
+        && !MRBC_ISNUMERIC(duration)) {
+
+        ESP_LOGE(
+            TAG,
+            "duration must be numeric."
+        );
+
+        arguments_valid = false;
+    }
+
+    if (arguments_valid
+        && async.tt != MRBC_TT_TRUE
+        && async.tt != MRBC_TT_FALSE) {
+
+        ESP_LOGE(
+            TAG,
+            "async must be true or false."
+        );
+
+        arguments_valid = false;
+    }
+
+    if (arguments_valid) {
+        const int octave_number =
+            MRBC_TO_INT(octave);
+
+        const int duration_ms =
+            MRBC_TO_INT(duration);
+
+        const bool async_mode =
+            async.tt == MRBC_TT_TRUE;
+
+        if (octave_number < 0
+            || octave_number > 8) {
+
+            ESP_LOGE(
+                TAG,
+                "octave must be between 0 and 8: %d",
+                octave_number
+            );
+
+            arguments_valid = false;
+        }
+
+        if (duration_ms <= 0) {
+            ESP_LOGE(
+                TAG,
+                "duration must be greater than zero: %d",
+                duration_ms
+            );
+
+            arguments_valid = false;
+        }
+
+        if (arguments_valid) {
+	  const int32_t frequency_hz =
+	    m5u_note_frequency(
+                reinterpret_cast<const char *>(note.string->data),
+	        octave_number
+	    );
+	  
+            if (frequency_hz <= 0) {
+                ESP_LOGE(
+                    TAG,
+                    "Unknown note: [%.*s]",
+                    static_cast<int>(note.string->size),
+                    reinterpret_cast<const char *>(
+                        note.string->data
+                    )
+                );
+
+                arguments_valid = false;
+            }
+            else {
+                result = M5.Speaker.tone(
+                    static_cast<uint32_t>(frequency_hz),
+                    static_cast<uint32_t>(duration_ms),
+                    0,
+                    true
+                );
+
+                ESP_LOGI(
+                    TAG,
+                    "Playing note: note=[%.*s] "
+                    "octave=%d frequency=%ld "
+                    "duration=%d async=%d result=%d",
+                    static_cast<int>(note.string->size),
+                    reinterpret_cast<const char *>(
+                        note.string->data
+                    ),
+                    octave_number,
+                    static_cast<long>(frequency_hz),
+                    duration_ms,
+                    async_mode ? 1 : 0,
+                    result ? 1 : 0
+                );
+
+                /*
+                 * 同期モードでは再生終了まで待つ。
+                 */
+                if (result && !async_mode) {
+                    while (M5.Speaker.isPlaying(0)) {
+                        vTaskDelay(
+                            pdMS_TO_TICKS(10)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /*
+     * キーワード引数を必ず解放する。
+     */
+    MRBC_KW_DELETE(
+        note,
+        octave,
+        duration,
+        async
+    );
+
+    if (result) {
+        SET_TRUE_RETURN();
+    }
+    else {
+        SET_FALSE_RETURN();
+    }
+}
 
 static void m5u_speaker_stop(mrbc_vm *vm,mrbc_value v[],int argc){M5.Speaker.stop();SET_NIL_RETURN();}
 
-static void m5u_speaker_volume(mrbc_vm *vm,mrbc_value v[],int argc){if(argc<1||!MRBC_ISNUMERIC(v[1])){SET_FALSE_RETURN();return;}int n=MRBC_TO_INT(v[1]);if(n<0)n=0;if(n>255)n=255;M5.Speaker.setVolume(n);SET_TRUE_RETURN();}
+//static void m5u_speaker_volume(mrbc_vm *vm,mrbc_value v[],int argc){if(argc<1||!MRBC_ISNUMERIC(v[1])){SET_FALSE_RETURN();return;}int n=MRBC_TO_INT(v[1]);if(n<0)n=0;if(n>255)n=255;M5.Speaker.setVolume(n);SET_TRUE_RETURN();}
+
+static void
+m5u_speaker_set_volume(mrbc_vm *vm, mrbc_value v[], int argc)
+{
+    if (argc < 1 || !MRBC_ISNUMERIC(v[1])) {
+        SET_FALSE_RETURN();
+        return;
+    }
+
+    int percent = MRBC_TO_INT(v[1]);
+
+    /*
+     * 0～100%の範囲に収める。
+     */
+    if (percent < 0) {
+        percent = 0;
+    }
+
+    if (percent > 100) {
+        percent = 100;
+    }
+
+    /*
+     * 0～100%をM5Unifiedの0～255へ変換する。
+     *
+     * +50は整数除算時の四捨五入用。
+     */
+    const int volume =
+        (percent * 255 + 50) / 100;
+
+    M5.Speaker.setVolume(volume);
+
+    ESP_LOGI(
+        TAG,
+        "Speaker volume: %d%% (%d/255)",
+        percent,
+        volume
+    );
+
+    SET_TRUE_RETURN();
+}
 
 INT_METHOD(m5u_battery_level,M5.Power.getBatteryLevel()) INT_METHOD(m5u_battery_voltage,M5.Power.getBatteryVoltage())
 
-INT_METHOD(m5u_battery_current,M5.Power.getBatteryCurrent()) BOOL_METHOD(m5u_charging,M5.Power.isCharging())
+INT_METHOD(m5u_battery_current,M5.Power.getBatteryCurrent()) BOOL_METHOD(m5u_battery_charging,M5.Power.isCharging())
 
 static void m5u_rtc_available(mrbc_vm *vm,mrbc_value v[],int argc){if(M5.Rtc.isEnabled())SET_TRUE_RETURN();else SET_FALSE_RETURN();}
 
@@ -1014,22 +1854,20 @@ extern "C"
 void mrbc_esp32_m5unified_gem_init(struct VM* vm)
 {
   mrbc_class *m5_class =
-    mrbc_define_class(0, "M5Unified", mrbc_class_object);
-  
+    mrbc_define_class(0, "M5Unified", mrbc_class_object);  
  
-  mrbc_define_method(0, m5_class, "new",         mrbc_esp32_m5unified_new);
-  mrbc_define_method(0, m5_class, "initialize",  mrbc_esp32_m5unified_initialize);
-  
-  mrbc_define_method(0, m5_class, "width",       mrbc_esp32_m5unified_width);
-  mrbc_define_method(0, m5_class, "height",      mrbc_esp32_m5unified_height);
-
-  mrbc_define_method(0, m5_class, "clear",       mrbc_esp32_m5unified_clear); 
-  mrbc_define_method(0, m5_class, "line",        mrbc_esp32_m5unified_line);  
-  mrbc_define_method(0, m5_class, "rect",        mrbc_esp32_m5unified_rect);
-  mrbc_define_method(0, m5_class, "circle",      mrbc_esp32_m5unified_circle);
-  mrbc_define_method(0, m5_class, "text",        mrbc_esp32_m5unified_text);
-  mrbc_define_method(0, m5_class, "pixel",       mrbc_esp32_m5unified_pixel);
-  mrbc_define_method(0,m5_class,"update",m5u_update);
+  mrbc_define_method(0,m5_class,"new",          mrbc_esp32_m5unified_new);
+  mrbc_define_method(0,m5_class,"initialize",   mrbc_esp32_m5unified_initialize); 
+  mrbc_define_method(0,m5_class,"lcd_width",    mrbc_esp32_m5unified_lcd_width);
+  mrbc_define_method(0,m5_class,"lcd_height",   mrbc_esp32_m5unified_lcd_height);
+  mrbc_define_method(0,m5_class,"lcd_rotation", mrbc_esp32_m5unified_lcd_rotation);
+  mrbc_define_method(0,m5_class,"lcd_clear",    mrbc_esp32_m5unified_lcd_clear); 
+  mrbc_define_method(0,m5_class,"lcd_line",     mrbc_esp32_m5unified_lcd_line);  
+  mrbc_define_method(0,m5_class,"lcd_rect",     mrbc_esp32_m5unified_lcd_rect);
+  mrbc_define_method(0,m5_class,"lcd_circle",   mrbc_esp32_m5unified_lcd_circle);
+  mrbc_define_method(0,m5_class,"lcd_text",     mrbc_esp32_m5unified_lcd_text);
+  mrbc_define_method(0,m5_class,"lcd_pixel",    mrbc_esp32_m5unified_lcd_pixel);
+  mrbc_define_method(0,m5_class,"read", m5u_read);
   mrbc_define_method(0,m5_class,"board",m5u_board);
   mrbc_define_method(0,m5_class,"touch_available?",m5u_touch_available);
   mrbc_define_method(0,m5_class,"touch_read",m5u_touch_read);
@@ -1049,32 +1887,45 @@ void mrbc_esp32_m5unified_gem_init(struct VM* vm)
   mrbc_define_method(0,m5_class,"imu_calibrating?",m5u_imu_calibrating);
   mrbc_define_method(0,m5_class,"imu_calibration_load",m5u_imu_calibration_load);
   mrbc_define_method(0,m5_class,"imu_calibration_clear",m5u_imu_calibration_clear);
-  mrbc_define_method(0,m5_class,"accel_available?",m5u_accel_available);
-  mrbc_define_method(0,m5_class,"accel_x",m5u_ax);
-  mrbc_define_method(0,m5_class,"accel_y",m5u_ay);
-  mrbc_define_method(0,m5_class,"accel_z",m5u_az);
-  mrbc_define_method(0,m5_class,"gyro_available?",m5u_gyro_available);
-  mrbc_define_method(0,m5_class,"gyro_x",m5u_gx);
-  mrbc_define_method(0,m5_class,"gyro_y",m5u_gy);
-  mrbc_define_method(0,m5_class,"gyro_z",m5u_gz);
-  mrbc_define_method(0,m5_class,"magnet_available?",m5u_mag_available);
-  mrbc_define_method(0,m5_class,"magnet_x",m5u_mx);
-  mrbc_define_method(0,m5_class,"magnet_y",m5u_my);
-  mrbc_define_method(0,m5_class,"magnet_z",m5u_mz);
-  mrbc_define_method(0,m5_class,"temperature",m5u_temperature);
-  mrbc_define_method(0,m5_class,"button_pressed?",m5u_button_pressed);
-  mrbc_define_method(0,m5_class,"button_was_pressed?",m5u_button_was_pressed);
-  mrbc_define_method(0,m5_class,"button_was_released?",m5u_button_was_released);
-  mrbc_define_method(0,m5_class,"button_clicked?",m5u_button_clicked);
-  mrbc_define_method(0,m5_class,"button_pressed_for?",m5u_button_pressed_for);
+  mrbc_define_method(0,m5_class,"imu_accel_available?",m5u_accel_available);
+  mrbc_define_method(0,m5_class,"imu_accel_x",m5u_ax);
+  mrbc_define_method(0,m5_class,"imu_accel_y",m5u_ay);
+  mrbc_define_method(0,m5_class,"imu_accel_z",m5u_az);
+  mrbc_define_method(0,m5_class,"imu_gyro_available?",m5u_gyro_available);
+  mrbc_define_method(0,m5_class,"imu_gyro_x",m5u_gx);
+  mrbc_define_method(0,m5_class,"imu_gyro_y",m5u_gy);
+  mrbc_define_method(0,m5_class,"imu_gyro_z",m5u_gz);
+  mrbc_define_method(0,m5_class,"imu_magnet_available?",m5u_mag_available);
+  mrbc_define_method(0,m5_class,"imu_magnet_x",m5u_mx);
+  mrbc_define_method(0,m5_class,"imu_magnet_y",m5u_my);
+  mrbc_define_method(0,m5_class,"imu_magnet_z",m5u_mz);
+  mrbc_define_method(0,m5_class,"imu_temperature",m5u_temperature);
+  mrbc_define_method(0,m5_class,"button_read", m5u_button_read);
+  mrbc_define_method(0,m5_class,"button_a_pressed?", m5u_button_a_pressed);
+  mrbc_define_method(0,m5_class,"button_a_was_pressed?", m5u_button_a_was_pressed);
+  mrbc_define_method(0,m5_class,"button_a_was_released?", m5u_button_a_was_released);
+  mrbc_define_method(0,m5_class,"button_a_clicked?", m5u_button_a_clicked);
+  mrbc_define_method(0,m5_class,"button_b_pressed?", m5u_button_b_pressed);
+  mrbc_define_method(0,m5_class,"button_b_was_pressed?", m5u_button_b_was_pressed);
+  mrbc_define_method(0,m5_class,"button_b_was_released?", m5u_button_b_was_released);
+  mrbc_define_method(0,m5_class,"button_b_clicked?", m5u_button_b_clicked);
+  mrbc_define_method(0,m5_class,"button_c_pressed?", m5u_button_c_pressed);
+  mrbc_define_method(0,m5_class,"button_c_was_pressed?", m5u_button_c_was_pressed);
+  mrbc_define_method(0,m5_class,"button_c_was_released?", m5u_button_c_was_released);
+  mrbc_define_method(0,m5_class,"button_c_clicked?", m5u_button_c_clicked);
+  mrbc_define_method(0,m5_class,"button_power_pressed?", m5u_button_power_pressed);
+  mrbc_define_method(0,m5_class,"button_power_was_pressed?", m5u_button_power_was_pressed);
+  mrbc_define_method(0,m5_class,"button_power_was_released?", m5u_button_power_was_released);
+  mrbc_define_method(0,m5_class,"button_power_clicked?", m5u_button_power_clicked);
   mrbc_define_method(0,m5_class,"speaker_available?",m5u_speaker_available);
-  mrbc_define_method(0,m5_class,"tone",m5u_tone);
+  mrbc_define_method(0,m5_class,"speaker_tone",m5u_speaker_tone);
+  mrbc_define_method(0,m5_class,"speaker_note",m5u_speaker_note);
   mrbc_define_method(0,m5_class,"speaker_stop",m5u_speaker_stop);
-  mrbc_define_method(0,m5_class,"speaker_volume=",m5u_speaker_volume);
+  mrbc_define_method(0,m5_class,"speaker_set_volume",m5u_speaker_set_volume);
   mrbc_define_method(0,m5_class,"battery_level",m5u_battery_level);
   mrbc_define_method(0,m5_class,"battery_voltage",m5u_battery_voltage);
   mrbc_define_method(0,m5_class,"battery_current",m5u_battery_current);
-  mrbc_define_method(0,m5_class,"charging?",m5u_charging);
+  mrbc_define_method(0,m5_class,"battery_charging?",m5u_battery_charging);
   mrbc_define_method(0,m5_class,"rtc_available?",m5u_rtc_available);
   mrbc_define_method(0,m5_class,"rtc_year",m5u_rtc_year);
   mrbc_define_method(0,m5_class,"rtc_month",m5u_rtc_month);
@@ -1084,4 +1935,3 @@ void mrbc_esp32_m5unified_gem_init(struct VM* vm)
   mrbc_define_method(0,m5_class,"rtc_second",m5u_rtc_second);
   mrbc_define_method(0,m5_class,"rtc_set",m5u_rtc_set);
 }  
-
