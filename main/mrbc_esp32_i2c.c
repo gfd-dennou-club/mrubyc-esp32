@@ -70,22 +70,20 @@ uint8_t * make_output_buffer(mrb_vm *vm, mrb_value v[], int argc,
 
 // M5Unifiedが初期化した内部I2Cバスの情報。
 static bool m5_internal_i2c_valid = false;
-static int m5_internal_i2c_port = -1;
-static int m5_internal_i2c_sda = -1;
-static int m5_internal_i2c_scl = -1;
+static int  m5_internal_i2c_port  = -1;
+static int  m5_internal_i2c_sda   = -1;
+static int  m5_internal_i2c_scl   = -1;
 
 // M5Unified側から呼ぶ登録関数
 void mrbc_esp32_i2c_set_m5_internal_bus(int port, int sda_pin, int scl_pin)
 {
-    m5_internal_i2c_port = port;
-    m5_internal_i2c_sda = sda_pin;
-    m5_internal_i2c_scl = scl_pin;
-
-    // すべての値を設定してから有効にする
-    m5_internal_i2c_valid = true;
-    ESP_LOGI(
-        TAG, "M5Unified internal I2C registered: port=%d SDA=%d SCL=%d",
-        port, sda_pin, scl_pin);
+  m5_internal_i2c_port  = port;
+  m5_internal_i2c_sda   = sda_pin;
+  m5_internal_i2c_scl   = scl_pin;
+  m5_internal_i2c_valid = true;
+  ESP_LOGI(
+	   TAG, "M5Unified internal I2C registered: port=%d SDA=%d SCL=%d",
+	   port, sda_pin, scl_pin);
 }
 
 

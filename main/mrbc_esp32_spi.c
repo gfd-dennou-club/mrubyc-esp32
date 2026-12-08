@@ -2,7 +2,7 @@
   @brief SPI class for ESP32 / ESP-IDF and mruby/c.
 
   Common peripheral I/O API, aligned with the STM32 reference implementation:
-    SPI.new(unit:, frequency:, mode:, first_bit:, mosi_pin:, miso_pin:, clk_pin:)
+    SPI.new(unit:, frequency:, mode:, first_bit:, mosi_pin:, miso_pin:, sclk_pin:)
     spi.setmode(frequency:, mode:, first_bit:)
     spi.read(read_bytes) -> String
     spi.write(data...) -> nil
@@ -32,7 +32,7 @@ static const char *TAG = "SPI";
 
 #define SPI_DEFAULT_MOSI_PIN   23
 #define SPI_DEFAULT_MISO_PIN   18
-#define SPI_DEFAULT_CLK_PIN    14
+#define SPI_DEFAULT_SCLK_PIN    14
 #define SPI_DEFAULT_FREQUENCY  656000
 #define SPI_DEFAULT_MODE       0
 #define SPI_MAX_TRANSFER_BYTES 65535
@@ -48,7 +48,7 @@ typedef struct {
   int32_t frequency;
   int mosi_pin;
   int miso_pin;
-  int clk_pin;
+  int sclk_pin;
   uint8_t mode;
   uint8_t first_bit;
   bool initialized;
@@ -56,6 +56,24 @@ typedef struct {
 
 uint8_t *make_output_buffer(mrb_vm *vm, mrb_value v[], int argc,
                             int start_idx, int *ret_bufsiz);
+
+// M5Unified が初期化した内部 SPI バスの情報。
+static bool m5_internal_spi_bus_valid = false;
+static int  m5_internal_spi_mosi  = -1;
+static int  m5_internal_spi_miso  = -1;
+static int  m5_internal_spi_sclk  = -1;
+
+// M5Unified側から呼ぶ登録関数
+void mrbc_esp32_spi_set_m5_internal_bus(int mosi_pin, int miso_pin, int sclk_pin)
+{
+  m5_internal_spi_mosi  = mosi_pin;
+  m5_internal_spi_miso  = miso_pin;
+  m5_internal_spi_sclk  = sclk_pin;
+  m5_internal_spi_bus_valid = true;
+  ESP_LOGI(TAG, "M5Unified internal SPI registered: MOSI=%d MISO=%d SCLK=%d",
+	   mosi_pin, miso_pin, sclk_pin);
+}
+
 
 static spi_data_t *spi_get_data(mrbc_value v[])
 {
@@ -141,7 +159,7 @@ static void c_spi_new(mrbc_vm *vm, mrbc_value v[], int argc)
 static void c_spi_initialize(mrbc_vm *vm, mrbc_value v[], int argc)
 {
   MRBC_KW_ARG(unit, frequency, freq, mode, first_bit,
-              mosi_pin, miso_pin, clk_pin);
+              mosi_pin, miso_pin, sclk_pin);
 
   spi_data_t *spi = spi_get_data(v);
   if (spi == NULL) {
@@ -150,9 +168,9 @@ static void c_spi_initialize(mrbc_vm *vm, mrbc_value v[], int argc)
   }
 
   memset(spi, 0, sizeof(*spi));
-
+  
 #if SOC_SPI_PERIPH_NUM > 2
-  spi->host = SPI3_HOST;  /* Preserve the previous implementation's default. */
+  spi->host = SPI3_HOST; 
 #else
   spi->host = SPI2_HOST;
 #endif
@@ -161,7 +179,7 @@ static void c_spi_initialize(mrbc_vm *vm, mrbc_value v[], int argc)
   spi->first_bit = SPI_FIRST_BIT_MSB;
   spi->mosi_pin = SPI_DEFAULT_MOSI_PIN;
   spi->miso_pin = SPI_DEFAULT_MISO_PIN;
-  spi->clk_pin = SPI_DEFAULT_CLK_PIN;
+  spi->sclk_pin = SPI_DEFAULT_SCLK_PIN;
   spi->initialized = false;
 
   if (MRBC_ISNUMERIC(unit)) {
@@ -170,43 +188,55 @@ static void c_spi_initialize(mrbc_vm *vm, mrbc_value v[], int argc)
       return;
     }
   }
-
+  
   if (MRBC_ISNUMERIC(frequency)) spi->frequency = MRBC_TO_INT(frequency);
   if (MRBC_ISNUMERIC(freq))      spi->frequency = MRBC_TO_INT(freq);
   if (MRBC_ISNUMERIC(mode))      spi->mode = MRBC_TO_INT(mode);
   if (MRBC_ISNUMERIC(first_bit)) spi->first_bit = MRBC_TO_INT(first_bit);
   if (MRBC_ISNUMERIC(mosi_pin))  spi->mosi_pin = MRBC_TO_INT(mosi_pin);
   if (MRBC_ISNUMERIC(miso_pin))  spi->miso_pin = MRBC_TO_INT(miso_pin);
-  if (MRBC_ISNUMERIC(clk_pin))   spi->clk_pin = MRBC_TO_INT(clk_pin);
-
+  if (MRBC_ISNUMERIC(sclk_pin))   spi->sclk_pin = MRBC_TO_INT(sclk_pin);
+  
   if (!spi_validate_settings(spi->frequency, spi->mode, spi->first_bit)) {
     mrbc_raise(vm, MRBC_CLASS(ArgumentError),
                "invalid frequency, mode, or first_bit");
     return;
   }
 
+  const bool same_as_m5_spi =
+    m5_internal_spi_bus_valid
+    && m5_internal_spi_mosi == spi->mosi_pin
+    && m5_internal_spi_miso == spi->miso_pin
+    && m5_internal_spi_sclk == spi->sclk_pin;
+
+  if (same_as_m5_spi) {
+    ESP_LOGI(TAG,"Using M5Unified SPI bus: MOSI=%d MISO=%d SCLK=%d",
+	     spi->mosi_pin, spi->miso_pin, spi->sclk_pin);
+    return;
+  }
+
   spi_bus_config_t bus_config = {
     .mosi_io_num = spi->mosi_pin,
     .miso_io_num = spi->miso_pin,
-    .sclk_io_num = spi->clk_pin,
+    .sclk_io_num = spi->sclk_pin,
     .quadwp_io_num = -1,
     .quadhd_io_num = -1,
     .max_transfer_sz = SPI_MAX_TRANSFER_BYTES,
   };
-
+  
   esp_err_t err = spi_bus_initialize(spi->host, &bus_config, SPI_DMA_CH_AUTO);
   if (err != ESP_OK) {
     spi_raise_esp_error(vm, "spi_bus_initialize", err);
     return;
   }
-
+  
   spi->initialized = true;
-
+  
   ESP_LOGI(TAG, "SPI bus initialized");
   ESP_LOGI(TAG, "unit: %d", (int)spi->host);
   ESP_LOGI(TAG, "mosi: %d", spi->mosi_pin);
   ESP_LOGI(TAG, "miso: %d", spi->miso_pin);
-  ESP_LOGI(TAG, "clk:  %d", spi->clk_pin);
+  ESP_LOGI(TAG, "sclk: %d", spi->sclk_pin);
   ESP_LOGI(TAG, "frequency: %ld", (long)spi->frequency);
   ESP_LOGI(TAG, "mode: %u", (unsigned)spi->mode);
   ESP_LOGI(TAG, "first_bit: %s",
